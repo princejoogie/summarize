@@ -7,6 +7,7 @@ export function parseArgs(argv: string[]): Options {
   program
     .name("summarize")
     .description("Summarize a YouTube video transcript")
+    .option("--config", "Configure chatterbox and whisper model paths")
     .option("--listen", "Play the generated summary after summarizing")
     .argument("[youtube_url]", "YouTube URL to summarize")
     .helpOption("--help", "Show this help message")
@@ -16,6 +17,15 @@ export function parseArgs(argv: string[]): Options {
     });
 
   program.parse(argv, { from: "user" });
+  const opts = program.opts<{ config?: boolean; listen?: boolean }>();
+
+  if (opts.config === true) {
+    return {
+      config: true,
+      listen: false,
+      url: null,
+    };
+  }
 
   const url = program.args[0];
   if (typeof url !== "string" || url.length === 0) {
@@ -25,7 +35,8 @@ export function parseArgs(argv: string[]): Options {
   }
 
   return {
-    listen: program.opts<{ listen?: boolean }>().listen === true,
+    config: false,
+    listen: opts.listen === true,
     url,
   };
 }

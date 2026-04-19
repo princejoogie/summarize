@@ -1,6 +1,12 @@
 export type Options = {
+  config: boolean;
   listen: boolean;
-  url: string;
+  url: string | null;
+};
+
+export type AppConfig = {
+  chatterboxPath: string;
+  whisperModel: string;
 };
 
 export type FilePaths = {

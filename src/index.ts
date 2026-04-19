@@ -1,15 +1,35 @@
 import { createWriteStream } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { parseArgs } from "./cli";
-import { CHATTERBOX_PATH, STATE_DIR, WHISPER_MODEL } from "./config";
+import { CONFIG_DIR, STATE_DIR, hasConfig, loadConfig, runConfigSetup } from "./config";
 import { createFilePaths, createSummaryPrompt, fileExists, shellEscape } from "./files";
 import { formatLogMessage, logStep, runWithLogWindow } from "./terminal";
-import type { FilePaths } from "./types";
+import type { AppConfig, FilePaths } from "./types";
 
 await main();
 
 async function main() {
   const options = parseArgs(Bun.argv.slice(2));
+
+  await mkdir(CONFIG_DIR, { recursive: true });
+
+  if (options.config) {
+    await runConfigSetup();
+    return;
+  }
+
+  if (!(await hasConfig())) {
+    process.stderr.write("Missing summarize config. Running setup first.\n");
+    await runConfigSetup();
+    process.stderr.write("Config saved. Re-run summarize to continue.\n");
+    return;
+  }
+
+  if (!options.url) {
+    process.exit(1);
+  }
+
+  const config = await loadConfig();
   const files = createFilePaths(options.url);
 
   await mkdir(STATE_DIR, { recursive: true });
@@ -19,7 +39,7 @@ async function main() {
     process.stdout.write(await readFile(files.summaryPath, "utf8"));
 
     if (options.listen) {
-      await playSummary(files);
+      await playSummary(files, config);
     }
 
     return;
@@ -37,7 +57,7 @@ async function main() {
   await runWithLogWindow("Generating transcript", 3, "whisper-cli", [
     "-otxt",
     "-m",
-    WHISPER_MODEL,
+    config.whisperModel,
     "-l",
     "auto",
     files.transcriptPrefix,
@@ -46,7 +66,7 @@ async function main() {
   await runSummary(files);
 
   if (options.listen) {
-    await playSummary(files);
+    await playSummary(files, config);
   }
 }
 
@@ -77,7 +97,7 @@ async function runSummary(files: FilePaths) {
   }
 }
 
-async function playSummary(files: FilePaths) {
+async function playSummary(files: FilePaths, config: AppConfig) {
   if (await fileExists(files.audioPath)) {
     logStep("Using cached audio...");
     await runWithLogWindow("Playing cached audio", 0, "ffplay", ["-autoexit", "-nodisp", files.audioPath]);
@@ -87,7 +107,7 @@ async function playSummary(files: FilePaths) {
   await runWithLogWindow(
     "Playing summary",
     0,
-    `${CHATTERBOX_PATH}/.venv/bin/python`,
-    [`${CHATTERBOX_PATH}/tts_play.py`, "-o", files.audioPath, files.summaryPath],
+    `${config.chatterboxPath}/.venv/bin/python`,
+    [`${config.chatterboxPath}/tts_play.py`, "-o", files.audioPath, files.summaryPath],
   );
 }
