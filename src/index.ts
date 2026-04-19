@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import chalk from "chalk";
 import { Command } from "commander";
-import ora from "ora";
+import ora, { spinners } from "ora";
 
 const CHATTERBOX_PATH = process.env.CHATTERBOX_PATH ?? "/home/joogie/documents/codes/github/chatterbox";
 const STATE_DIR = path.join(homedir(), ".local", "state", "summarize");
@@ -22,6 +22,13 @@ type FilePaths = {
   summaryPath: string;
   audioPath: string;
 };
+
+type OutputState = {
+  partial: string;
+  lines: string[];
+};
+
+const TASK_SPINNER = spinners.dots;
 
 await main();
 
@@ -60,7 +67,6 @@ async function main() {
     files.transcriptPrefix,
   ]);
 
-  logStep("Summarizing transcript...");
   await runSummary(files);
 
   if (options.listen) {
@@ -99,12 +105,7 @@ function parseArgs(argv: string[]): Options {
 
 async function runSummary(files: FilePaths) {
   const summaryFile = createWriteStream(files.summaryPath, { flags: "w" });
-  const spinner = process.stderr.isTTY
-    ? ora({
-        text: formatLogMessage("Summarizing transcript..."),
-        stream: process.stderr,
-      }).start()
-    : null;
+  process.stderr.write(`${formatLogMessage("Summarizing transcript...")}\n`);
   const proc = Bun.spawn(["opencode", "run", createSummaryPrompt(files.transcriptPath)], {
     stdout: "pipe",
     stderr: "inherit",
@@ -112,28 +113,19 @@ async function runSummary(files: FilePaths) {
 
   try {
     const reader = proc.stdout.getReader();
-    let sawOutput = false;
 
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (!sawOutput) {
-        sawOutput = true;
-        spinner?.stop();
-      }
       process.stdout.write(value);
       summaryFile.write(value);
     }
 
     const exitCode = await proc.exited;
-    if (!sawOutput) {
-      finishSpinner(spinner, "Summarizing transcript", exitCode === 0);
-    }
     if (exitCode !== 0) {
       process.exit(exitCode);
     }
   } finally {
-    spinner?.stop();
     summaryFile.end();
   }
 }
@@ -154,14 +146,14 @@ async function playSummary(files: FilePaths) {
 }
 
 async function runWithLogWindow(message: string, lineCount: number, command: string, args: string[]) {
-  const spinner = process.stderr.isTTY && lineCount === 0
-    ? ora({
-        text: formatLogMessage(`${message}...`),
-        stream: process.stderr,
-      }).start()
-    : null;
+  const useTTY = process.stderr.isTTY;
 
-  logStep(`${message}...`);
+  if (!useTTY) {
+    logStep(`${message}...`);
+  } else {
+    process.stderr.write(`${formatTaskLine(message, { kind: "running", frameIndex: 0 })}\n`);
+    process.stderr.write("\n".repeat(lineCount));
+  }
 
   const proc = Bun.spawn([command, ...args], {
     stdout: "pipe",
@@ -172,26 +164,24 @@ async function runWithLogWindow(message: string, lineCount: number, command: str
   const state = createOutputState();
   let combinedOutput = "";
   let renderTimer: ReturnType<typeof setInterval> | null = null;
+  let frameIndex = 0;
 
   const consume = async (stream: ReadableStream<Uint8Array>) => {
     const reader = stream.getReader();
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (spinner) {
-        spinner.stop();
-      }
       const text = decoder.decode(value, { stream: true });
       combinedOutput += text;
       appendOutput(state, text);
     }
   };
 
-  if (process.stderr.isTTY && lineCount > 0) {
-    process.stderr.write("\n".repeat(lineCount));
+  if (useTTY) {
     renderTimer = setInterval(() => {
-      renderLogWindow(lineCount, state.lines, state.partial);
-    }, 200);
+      frameIndex = (frameIndex + 1) % TASK_SPINNER.frames.length;
+      renderTaskBlock(message, lineCount, state, { kind: "running", frameIndex });
+    }, TASK_SPINNER.interval);
   }
 
   try {
@@ -200,37 +190,37 @@ async function runWithLogWindow(message: string, lineCount: number, command: str
 
     if (renderTimer) {
       clearInterval(renderTimer);
-      renderLogWindow(lineCount, state.lines, state.partial);
+      renderTimer = null;
     }
 
-    if (spinner) {
-      finishSpinner(spinner, message, exitCode === 0);
+    if (useTTY) {
+      renderTaskBlock(message, lineCount, state, { kind: "done", success: exitCode === 0 });
+      collapseTaskBlock(lineCount);
     } else {
-      finishLogWindow(message, lineCount, exitCode === 0);
+      finishLogWindow(message, exitCode === 0);
     }
 
     if (exitCode !== 0) {
-      if (!process.stderr.isTTY || lineCount === 0) {
+      if (!useTTY) {
         process.stderr.write(combinedOutput);
       }
       process.exit(exitCode);
     }
   } finally {
-    spinner?.stop();
     if (renderTimer) {
       clearInterval(renderTimer);
     }
   }
 }
 
-function createOutputState() {
+function createOutputState(): OutputState {
   return {
     partial: "",
     lines: [] as string[],
   };
 }
 
-function appendOutput(state: { partial: string; lines: string[] }, text: string) {
+function appendOutput(state: OutputState, text: string) {
   const normalized = text.replace(/\r/g, "\n");
   const parts = (state.partial + normalized).split("\n");
   state.partial = parts.pop() ?? "";
@@ -238,36 +228,54 @@ function appendOutput(state: { partial: string; lines: string[] }, text: string)
   state.lines = state.lines.slice(-200);
 }
 
-function renderLogWindow(lineCount: number, lines: string[], partial: string) {
-  if (!process.stderr.isTTY || lineCount <= 0) {
+function renderTaskBlock(
+  message: string,
+  lineCount: number,
+  state: OutputState,
+  status: { kind: "running"; frameIndex: number } | { kind: "done"; success: boolean },
+) {
+  if (!process.stderr.isTTY) {
     return;
   }
 
-  const displayLines = partial ? [...lines, partial] : lines;
+  const totalLines = lineCount + 1;
+  process.stderr.write(`\u001B[${totalLines}A`);
+
+  process.stderr.write(`\u001B[2K\r${formatTaskLine(message, status)}\n`);
+
+  const displayLines = state.partial ? [...state.lines, state.partial] : state.lines;
   const windowLines = displayLines.slice(-lineCount);
   const padded = Array.from({ length: lineCount }, (_, index) => windowLines[index] ?? "");
 
-  process.stderr.write(`\u001B[${lineCount}A`);
   for (const line of padded) {
-    process.stderr.write(`\u001B[2K\r  ${line}\n`);
+    process.stderr.write(`\u001B[2K\r  ${truncateForTerminal(line, 2)}\n`);
   }
 }
 
-function finishLogWindow(message: string, lineCount: number, success: boolean) {
+function collapseTaskBlock(lineCount: number) {
+  if (!process.stderr.isTTY || lineCount === 0) {
+    return;
+  }
+
+  process.stderr.write(`\u001B[${lineCount}A\u001B[${lineCount}M`);
+}
+
+function formatTaskLine(
+  message: string,
+  status: { kind: "running"; frameIndex: number } | { kind: "done"; success: boolean },
+) {
+  const prefix = formatLogPrefix();
+  const indicator = status.kind === "running"
+    ? chalk.cyan(TASK_SPINNER.frames[status.frameIndex] ?? TASK_SPINNER.frames[0] ?? "-")
+    : formatMarker(status.success);
+
+  return truncateForTerminal(`${prefix} ${indicator} ${chalk.white(message)}`);
+}
+
+function finishLogWindow(message: string, success: boolean) {
   const marker = formatMarker(success);
 
-  if (!process.stderr.isTTY) {
-    process.stderr.write(`${formatLogPrefix()} ${message} ${marker}\n`);
-    return;
-  }
-
-  if (lineCount === 0) {
-    process.stderr.write(`\u001B[1A\u001B[2K\r${formatLogPrefix()} ${message} ${marker}\n`);
-    return;
-  }
-
-  process.stderr.write(`\u001B[${lineCount + 1}A\u001B[2K\r${formatLogPrefix()} ${message} ${marker}\n`);
-  process.stderr.write(`\u001B[${lineCount}M`);
+  process.stderr.write(`${formatLogPrefix()} ${message} ${marker}\n`);
 }
 
 function logStep(message: string) {
@@ -291,15 +299,57 @@ function finishSpinner(spinner: ReturnType<typeof ora> | null, message: string, 
 }
 
 function formatLogPrefix() {
-  return chalk.cyan("[LOG]");
+  return "";
 }
 
 function formatLogMessage(message: string) {
-  return `${formatLogPrefix()} ${chalk.white(message)}`;
+  const prefix = formatLogPrefix();
+  return prefix ? `${prefix} ${chalk.white(message)}` : chalk.white(message);
 }
 
 function formatMarker(success: boolean) {
   return success ? chalk.green("✓") : chalk.red("x");
+}
+
+function truncateForTerminal(text: string, indent = 0) {
+  const sanitized = text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1A\x1C-\x1F\x7F]/g, "");
+  const columns = process.stderr.columns ?? 80;
+  const maxWidth = Math.max(20, columns - indent);
+
+  if (stringWidth(sanitized) <= maxWidth) {
+    return sanitized;
+  }
+
+  return `${sliceVisible(sanitized, Math.max(0, maxWidth - 3))}...`;
+}
+
+function stringWidth(text: string) {
+  return stripAnsi(text).length;
+}
+
+function sliceVisible(text: string, maxWidth: number) {
+  let visible = 0;
+  let index = 0;
+
+  while (index < text.length && visible < maxWidth) {
+    if (text[index] === "\u001B") {
+      const end = text.indexOf("m", index);
+      if (end === -1) {
+        break;
+      }
+      index = end + 1;
+      continue;
+    }
+
+    visible += 1;
+    index += 1;
+  }
+
+  return text.slice(0, index);
+}
+
+function stripAnsi(text: string) {
+  return text.replace(/\u001B\[[0-9;]*m/g, "");
 }
 
 function createFilePaths(url: string): FilePaths {
@@ -360,7 +410,7 @@ Read the transcript at \`${transcriptPath}\` and write a concise summary.
 Reply with only the summary.
 Do not ask follow-up questions.
 Do not add prefaces, explanations, or meta commentary.
-Do not say things like 'the transcript says' or 'here is a summary' or anything along those lines.
+Do not say things like 'the transcript says..', 'here is a summary..', 'reading the transcript..' or anything along those lines.
 
 You may insert occasional reaction markers when they fit naturally.
 Allowed markers: [clear throat], [sigh], [shush], [cough], [groan], [sniff], [gasp], [chuckle], [laugh].
